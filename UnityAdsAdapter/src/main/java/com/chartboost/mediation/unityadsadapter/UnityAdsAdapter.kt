@@ -12,7 +12,6 @@ import android.content.Context
 import android.util.Size
 import com.chartboost.chartboostmediationsdk.ChartboostMediationSdk
 import com.chartboost.chartboostmediationsdk.ad.ChartboostMediationBannerAdView.ChartboostMediationBannerSize.Companion.asSize
-import com.chartboost.chartboostmediationsdk.domain.AdFormat
 import com.chartboost.chartboostmediationsdk.domain.ChartboostMediationAdException
 import com.chartboost.chartboostmediationsdk.domain.ChartboostMediationError
 import com.chartboost.chartboostmediationsdk.domain.PartnerAd
@@ -56,17 +55,22 @@ import com.chartboost.core.consent.ConsentManagementPlatform
 import com.chartboost.core.consent.ConsentValue
 import com.chartboost.core.consent.ConsentValues
 import com.chartboost.mediation.unityadsadapter.UnityAdsAdapterConfiguration.adapterVersion
-import com.unity3d.ads.IUnityAdsInitializationListener
-import com.unity3d.ads.IUnityAdsLoadListener
-import com.unity3d.ads.IUnityAdsShowListener
+import com.unity3d.ads.BannerAd
+import com.unity3d.ads.BannerConfiguration
+import com.unity3d.ads.BannerShowListener
+import com.unity3d.ads.BannerSize
+import com.unity3d.ads.InitializationConfiguration
+import com.unity3d.ads.InterstitialAd
+import com.unity3d.ads.InterstitialShowListener
+import com.unity3d.ads.LoadConfiguration
+import com.unity3d.ads.LoadListener
+import com.unity3d.ads.LogLevel
+import com.unity3d.ads.MediationInfo
+import com.unity3d.ads.RewardedAd
+import com.unity3d.ads.RewardedShowListener
+import com.unity3d.ads.ShowFinishState
 import com.unity3d.ads.UnityAds
-import com.unity3d.ads.UnityAds.UnityAdsLoadError
-import com.unity3d.ads.UnityAds.UnityAdsShowError
-import com.unity3d.ads.metadata.MediationMetaData
-import com.unity3d.ads.metadata.MetaData
-import com.unity3d.services.banners.BannerErrorInfo
-import com.unity3d.services.banners.BannerView
-import com.unity3d.services.banners.UnityBannerSize
+import com.unity3d.ads.UnityAdsError
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
@@ -90,23 +94,38 @@ class UnityAdsAdapter : PartnerAdapter {
          */
         private var readinessTracker = mutableMapOf<String, Boolean>()
 
+        // Unity Ads public error codes (gatewayprotocol.v1.PublicErrorCode).
+        private const val ERROR_CODE_TIMEOUT = 2
+        private const val ERROR_CODE_LOAD_NO_FILL = 52100
+        private const val ERROR_CODE_LOAD_NOT_INITIALIZED = 52101
+        private const val ERROR_CODE_LOAD_NETWORK = 52105
+
         /**
-         * Convert a given Unity Ads error code into a [ChartboostMediationError].
-         *
-         * @param error The Unity Ads error code - either a [UnityAds.UnityAdsLoadError] or [UnityAds.UnityAdsShowError].
-         *
-         * @return The corresponding [ChartboostMediationError].
+         * Convert a Unity Ads load [UnityAdsError] into a [ChartboostMediationError].
          */
-        private fun getChartboostMediationError(error: Any) =
-            when (error) {
-                UnityAds.UnityAdsInitializationError.AD_BLOCKER_DETECTED -> ChartboostMediationError.InitializationError.AdBlockerDetected
-                UnityAdsLoadError.NO_FILL -> ChartboostMediationError.LoadError.NoFill
-                UnityAdsLoadError.INITIALIZE_FAILED, UnityAdsShowError.NOT_INITIALIZED -> ChartboostMediationError.InitializationError.Unknown
-                UnityAdsShowError.NO_CONNECTION -> ChartboostMediationError.OtherError.NoConnectivity
-                UnityAdsLoadError.TIMEOUT -> ChartboostMediationError.LoadError.AdRequestTimeout
-                UnityAdsShowError.TIMEOUT -> ChartboostMediationError.ShowError.Timeout
+        private fun getLoadError(error: UnityAdsError?) =
+            when (error?.code) {
+                ERROR_CODE_LOAD_NO_FILL -> ChartboostMediationError.LoadError.NoFill
+                ERROR_CODE_LOAD_NOT_INITIALIZED -> ChartboostMediationError.InitializationError.Unknown
+                ERROR_CODE_LOAD_NETWORK -> ChartboostMediationError.OtherError.NoConnectivity
+                ERROR_CODE_TIMEOUT -> ChartboostMediationError.LoadError.AdRequestTimeout
                 else -> ChartboostMediationError.OtherError.PartnerError
             }
+
+        /**
+         * Convert a Unity Ads show [UnityAdsError] into a [ChartboostMediationError].
+         */
+        private fun getShowError(error: UnityAdsError) =
+            when (error.code) {
+                ERROR_CODE_TIMEOUT -> ChartboostMediationError.ShowError.Timeout
+                else -> ChartboostMediationError.OtherError.PartnerError
+            }
+
+        /**
+         * The mediation details reported to Unity Ads.
+         */
+        private val mediationInfo
+            get() = MediationInfo("Chartboost", ChartboostMediationSdk.getVersion(), adapterVersion)
     }
 
     /**
@@ -118,6 +137,11 @@ class UnityAdsAdapter : PartnerAdapter {
      * A map of Chartboost Mediation's listeners for the corresponding load identifier.
      */
     private val listeners = mutableMapOf<String, PartnerAdListener>()
+
+    /**
+     * Loaded Unity Ads banners, keyed by load identifier, retained until invalidated.
+     */
+    private val bannerAds = mutableMapOf<String, BannerAd>()
 
     /**
      * Initialize the Unity Ads SDK so that it is ready to request ads.
@@ -137,8 +161,6 @@ class UnityAdsAdapter : PartnerAdapter {
             .trim()
             .takeIf { it.isNotEmpty() }
             ?.let { gameId ->
-                setMediationMetadata(context)
-
                 return suspendCancellableCoroutine { continuation ->
                     fun resumeOnce(result: Result<Map<String, Any>>) {
                         if (continuation.isActive) {
@@ -146,32 +168,29 @@ class UnityAdsAdapter : PartnerAdapter {
                         }
                     }
 
-                    UnityAds.initialize(
-                        context.applicationContext,
-                        gameId,
-                        false,
-                        object : IUnityAdsInitializationListener {
-                            override fun onInitializationComplete() {
-                                PartnerLogController.log(SETUP_SUCCEEDED)
-                                resumeOnce(Result.success(emptyMap()))
-                            }
+                    val configuration =
+                        InitializationConfiguration.Builder(gameId)
+                            .withContext(context.applicationContext)
+                            .withLogLevel(if (UnityAdsAdapterConfiguration.debugMode) LogLevel.DEBUG else LogLevel.INFO)
+                            .withMediationInfo(mediationInfo)
+                            .build()
 
-                            override fun onInitializationFailed(
-                                error: UnityAds.UnityAdsInitializationError?,
-                                message: String?,
-                            ) {
-                                PartnerLogController.log(
-                                    SETUP_FAILED,
-                                    "Error: $error. Message: $message",
-                                )
-                                resumeOnce(
-                                    Result.failure(
-                                        ChartboostMediationAdException(ChartboostMediationError.InitializationError.Unknown),
-                                    ),
-                                )
-                            }
-                        },
-                    )
+                    UnityAds.initialize(configuration) { error ->
+                        if (error == null) {
+                            PartnerLogController.log(SETUP_SUCCEEDED)
+                            resumeOnce(Result.success(emptyMap()))
+                        } else {
+                            PartnerLogController.log(
+                                SETUP_FAILED,
+                                "Error: ${error.code}. Message: ${error.message}",
+                            )
+                            resumeOnce(
+                                Result.failure(
+                                    ChartboostMediationAdException(ChartboostMediationError.InitializationError.Unknown),
+                                ),
+                            )
+                        }
+                    }
                 }
             } ?: run {
             PartnerLogController.log(SETUP_FAILED, "Missing game_id value.")
@@ -247,70 +266,74 @@ class UnityAdsAdapter : PartnerAdapter {
                 }
             }
 
-            val ad =
-                BannerView(
-                    context,
-                    request.partnerPlacement,
-                    getUnityAdsBannerSize(request.bannerSize?.asSize()),
-                )
-
-            ad.listener =
-                object : BannerView.Listener() {
-                    override fun onBannerLoaded(bannerAdView: BannerView) {
-                        readinessTracker[request.partnerPlacement] = true
-
-                        PartnerLogController.log(LOAD_SUCCEEDED)
-                        resumeOnce(
-                            Result.success(
-                                PartnerAd(
-                                    ad = bannerAdView,
-                                    details = emptyMap(),
-                                    request = request,
-                                ),
-                            ),
-                        )
-                    }
-
-                    override fun onBannerShown(bannerAdView: BannerView?) {
+            val showListener =
+                object : BannerShowListener {
+                    override fun onImpression(banner: BannerAd) {
                         PartnerLogController.log(DID_TRACK_IMPRESSION)
                         listener.onPartnerAdImpression(
                             PartnerAd(
-                                ad = bannerAdView,
+                                ad = banner.view,
                                 details = emptyMap(),
                                 request = request,
                             ),
                         )
                     }
 
-                    override fun onBannerClick(bannerAdView: BannerView) {
+                    override fun onClicked(banner: BannerAd) {
                         PartnerLogController.log(DID_CLICK)
                         listener.onPartnerAdClicked(
                             PartnerAd(
-                                ad = bannerAdView,
+                                ad = banner.view,
                                 details = emptyMap(),
                                 request = request,
                             ),
                         )
                     }
 
-                    override fun onBannerFailedToLoad(
-                        bannerAdView: BannerView,
-                        errorInfo: BannerErrorInfo,
+                    override fun onFailedToShow(
+                        banner: BannerAd,
+                        error: UnityAdsError,
                     ) {
-                        readinessTracker[request.partnerPlacement] = false
-
                         PartnerLogController.log(
-                            LOAD_FAILED,
-                            "Error: ${errorInfo.errorCode}. " +
-                                "Message: ${errorInfo.errorMessage}",
+                            CUSTOM,
+                            "Banner failed to show. Error: ${error.code}. Message: ${error.message}",
                         )
-                        resumeOnce(Result.failure(ChartboostMediationAdException(ChartboostMediationError.LoadError.Unknown)))
                     }
-
-                    override fun onBannerLeftApplication(bannerView: BannerView) {}
                 }
 
-            ad.load()
+            val configuration =
+                BannerConfiguration.Builder(
+                    request.partnerPlacement,
+                    getUnityAdsBannerSize(request.bannerSize?.asSize()),
+                    showListener,
+                ).withMediationInfo(mediationInfo)
+                    .build()
+
+            BannerAd.load(configuration) { banner, error ->
+                if (banner != null && error == null) {
+                    readinessTracker[request.partnerPlacement] = true
+                    bannerAds[request.identifier] = banner
+
+                    PartnerLogController.log(LOAD_SUCCEEDED)
+                    resumeOnce(
+                        Result.success(
+                            PartnerAd(
+                                ad = banner.view,
+                                details = emptyMap(),
+                                request = request,
+                            ),
+                        ),
+                    )
+                } else {
+                    readinessTracker[request.partnerPlacement] = false
+
+                    PartnerLogController.log(
+                        LOAD_FAILED,
+                        "Error: ${error?.code}. Message: ${error?.message}",
+                    )
+                    resumeOnce(Result.failure(ChartboostMediationAdException(ChartboostMediationError.LoadError.Unknown)))
+                }
+            }
         }
     }
 
@@ -327,15 +350,17 @@ class UnityAdsAdapter : PartnerAdapter {
         // Save the listener for later use.
         listeners[request.identifier] = listener
 
+        val configuration =
+            LoadConfiguration.Builder(request.partnerPlacement)
+                .withMediationInfo(mediationInfo)
+                .build()
+
         return suspendCancellableCoroutine { continuation ->
-            UnityAds.load(
-                request.partnerPlacement,
-                InterstitialAdLoadListener(
-                    WeakReference(continuation),
-                    request = request,
-                    listener = listener,
-                )
-            )
+            if (request.format == PartnerAdFormats.REWARDED) {
+                RewardedAd.load(configuration, FullscreenAdLoadListener(WeakReference(continuation), request))
+            } else {
+                InterstitialAd.load(configuration, FullscreenAdLoadListener(WeakReference(continuation), request))
+            }
         }
     }
 
@@ -393,15 +418,22 @@ class UnityAdsAdapter : PartnerAdapter {
         readinessTracker[partnerAd.request.partnerPlacement] = false
 
         return suspendCancellableCoroutine { continuation ->
-            UnityAds.show(
-                activity,
-                partnerAd.request.partnerPlacement,
-                InterstitialAdShowListener(
+            val callbacks =
+                FullscreenAdShowCallbacks(
                     WeakReference(continuation),
                     listener = listener,
-                    partnerAd = partnerAd
+                    partnerAd = partnerAd,
                 )
-            )
+            when (val ad = partnerAd.ad) {
+                is RewardedAd -> ad.show(activity, null, callbacks.rewardedShowListener)
+                is InterstitialAd -> ad.show(activity, null, callbacks.interstitialShowListener)
+                else -> {
+                    PartnerLogController.log(SHOW_FAILED, "Ad is not a Unity Ads fullscreen ad.")
+                    callbacks.resumeOnce(
+                        Result.failure(ChartboostMediationAdException(ChartboostMediationError.ShowError.AdNotFound)),
+                    )
+                }
+            }
         }
     }
 
@@ -436,14 +468,8 @@ class UnityAdsAdapter : PartnerAdapter {
         listeners.remove(partnerAd.request.identifier)
         readinessTracker.remove(partnerAd.request.partnerPlacement)
 
-        // Only invalidate banner ads.
-        // For fullscreen ads, since Unity Ads does not provide an ad in the load callback, we
-        // don't have an ad in PartnerAd to invalidate.
-        partnerAd.ad?.let {
-            if (it is BannerView) {
-                it.destroy()
-            }
-        }
+        // Unity Ads exposes no destroy API for ads; dropping our references is all that's possible.
+        bannerAds.remove(partnerAd.request.identifier)
 
         PartnerLogController.log(INVALIDATE_SUCCEEDED)
         return Result.success(partnerAd)
@@ -472,10 +498,7 @@ class UnityAdsAdapter : PartnerAdapter {
                     else -> GDPR_CONSENT_UNKNOWN
                 },
             )
-            MetaData(context).apply {
-                this["gdpr.consent"] = it == ConsentValues.GRANTED
-                commit()
-            }
+            UnityAds.userConsent = it == ConsentValues.GRANTED
         }
 
         val hasGrantedUspConsent =
@@ -495,9 +518,7 @@ class UnityAdsAdapter : PartnerAdapter {
                 },
             )
 
-            val gdprMetaData = MetaData(context)
-            gdprMetaData["privacy.consent"] = hasGrantedUspConsent
-            gdprMetaData.commit()
+            UnityAds.userOptOut = !hasGrantedUspConsent
         }
     }
 
@@ -519,23 +540,8 @@ class UnityAdsAdapter : PartnerAdapter {
             },
         )
 
-        val coppaMetaData = MetaData(context)
-
-        // True if the user is over the age limit, meaning that the subject is not underage.
-        // False if the user is under the limit, meaning subject is underage.
-        coppaMetaData["privacy.useroveragelimit"] = !isUserUnderage
-        coppaMetaData.commit()
-    }
-
-    /**
-     * Send mediation-specific data to Unity Ads.
-     */
-    private fun setMediationMetadata(context: Context) {
-        val mediationMetaData = MediationMetaData(context)
-        mediationMetaData.setName("Chartboost")
-        mediationMetaData.setVersion(ChartboostMediationSdk.getVersion())
-        mediationMetaData["adapter_version"] = adapterVersion
-        mediationMetaData.commit()
+        // Underage users get non-behavioral (contextual) ads only.
+        UnityAds.nonBehavioral = isUserUnderage
     }
 
     /**
@@ -545,29 +551,27 @@ class UnityAdsAdapter : PartnerAdapter {
      *
      * @return The Unity Ads banner size.
      */
-    private fun getUnityAdsBannerSize(size: Size?): UnityBannerSize {
+    private fun getUnityAdsBannerSize(size: Size?): BannerSize {
         return size?.height?.let {
             when {
-                it in 50 until 90 -> UnityBannerSize(320, 50)
-                it in 90 until 250 -> UnityBannerSize(728, 90)
-                it >= 250 -> UnityBannerSize(300, 250)
-                else -> UnityBannerSize(320, 50)
+                it in 50 until 90 -> BannerSize.standard
+                it in 90 until 250 -> BannerSize.leaderboard
+                it >= 250 -> BannerSize(300, 250)
+                else -> BannerSize.standard
             }
-        } ?: UnityBannerSize(320, 50)
+        } ?: BannerSize.standard
     }
 
     /**
-     * Callback for loading interstitial ads.
+     * Callback for loading fullscreen (interstitial and rewarded) ads.
      *
-     * @param continuationRef A [WeakReference] to the [CancellableContinuation] to be resumed once the ad is shown.
+     * @param continuationRef A [WeakReference] to the [CancellableContinuation] to be resumed once the ad is loaded.
      * @param request A [PartnerAdLoadRequest] object containing the request.
-     * @param listener A [PartnerAdListener] to be notified of ad events.
      */
-    private class InterstitialAdLoadListener(
+    private class FullscreenAdLoadListener<T : Any>(
         private val continuationRef: WeakReference<CancellableContinuation<Result<PartnerAd>>>,
         private val request: PartnerAdLoadRequest,
-        private val listener: PartnerAdListener,
-    ): IUnityAdsLoadListener {
+    ) : LoadListener<T> {
         fun resumeOnce(result: Result<PartnerAd>) {
             continuationRef.get()?.let {
                 if (it.isActive) {
@@ -581,45 +585,41 @@ class UnityAdsAdapter : PartnerAdapter {
             }
         }
 
-        override fun onUnityAdsAdLoaded(placementId: String) {
-            readinessTracker[request.partnerPlacement] = true
+        override fun onAdLoaded(unityAd: T?, error: UnityAdsError?) {
+            if (unityAd != null && error == null) {
+                readinessTracker[request.partnerPlacement] = true
 
-            PartnerLogController.log(LOAD_SUCCEEDED)
-            resumeOnce(
-                Result.success(
-                    PartnerAd(
-                        ad = null,
-                        details = emptyMap(),
-                        request = request,
+                PartnerLogController.log(LOAD_SUCCEEDED)
+                resumeOnce(
+                    Result.success(
+                        PartnerAd(
+                            ad = unityAd,
+                            details = emptyMap(),
+                            request = request,
+                        ),
                     ),
-                ),
-            )
-        }
+                )
+            } else {
+                readinessTracker[request.partnerPlacement] = false
 
-        override fun onUnityAdsFailedToLoad(
-            placementId: String,
-            error: UnityAdsLoadError,
-            message: String,
-        ) {
-            readinessTracker[request.partnerPlacement] = false
-
-            PartnerLogController.log(LOAD_FAILED, "Error: ${error.name}. Message: $message")
-            resumeOnce(Result.failure(ChartboostMediationAdException(getChartboostMediationError(error))))
+                PartnerLogController.log(LOAD_FAILED, "Error: ${error?.code}. Message: ${error?.message}")
+                resumeOnce(Result.failure(ChartboostMediationAdException(getLoadError(error))))
+            }
         }
     }
 
     /**
-     * Callback for showing interstitial ads.
+     * Callback for showing fullscreen (interstitial and rewarded) ads.
      *
      * @param continuationRef A [WeakReference] to the [CancellableContinuation] to be resumed once the ad is shown.
      * @param listener A [PartnerAdListener] to be notified of ad events.
      * @param partnerAd A [PartnerAd] object containing the ad to show.
      */
-    private class InterstitialAdShowListener(
+    private class FullscreenAdShowCallbacks(
         private val continuationRef: WeakReference<CancellableContinuation<Result<PartnerAd>>>,
         private val listener: PartnerAdListener?,
         private val partnerAd: PartnerAd,
-    ): IUnityAdsShowListener {
+    ) {
         fun resumeOnce(result: Result<PartnerAd>) {
             continuationRef.get()?.let {
                 if (it.isActive) {
@@ -633,19 +633,15 @@ class UnityAdsAdapter : PartnerAdapter {
             }
         }
 
-        override fun onUnityAdsShowFailure(
-            placementId: String,
-            error: UnityAdsShowError,
-            message: String,
-        ) {
+        private fun handleFailed(error: UnityAdsError) {
             PartnerLogController.log(
                 SHOW_FAILED,
-                "Error: ${error.name}. Message: $message",
+                "Error: ${error.code}. Message: ${error.message}",
             )
-            resumeOnce(Result.failure(ChartboostMediationAdException(getChartboostMediationError(error))))
+            resumeOnce(Result.failure(ChartboostMediationAdException(getShowError(error))))
         }
 
-        override fun onUnityAdsShowStart(placementId: String) {
+        private fun handleStarted() {
             PartnerLogController.log(SHOW_SUCCEEDED)
             listener?.onPartnerAdImpression(partnerAd)
                 ?: PartnerLogController.log(
@@ -655,7 +651,7 @@ class UnityAdsAdapter : PartnerAdapter {
             resumeOnce(Result.success(partnerAd))
         }
 
-        override fun onUnityAdsShowClick(placementId: String) {
+        private fun handleClicked() {
             PartnerLogController.log(DID_CLICK)
             listener?.onPartnerAdClicked(partnerAd) ?: run {
                 PartnerLogController.log(
@@ -666,22 +662,8 @@ class UnityAdsAdapter : PartnerAdapter {
             }
         }
 
-        override fun onUnityAdsShowComplete(
-            placementId: String,
-            state: UnityAds.UnityAdsShowCompletionState,
-        ) {
+        private fun handleCompleted() {
             readinessTracker[partnerAd.request.partnerPlacement] = false
-            if (partnerAd.request.format == AdFormat.REWARDED.key &&
-                state == UnityAds.UnityAdsShowCompletionState.COMPLETED
-            ) {
-                PartnerLogController.log(DID_REWARD)
-                listener?.onPartnerAdRewarded(partnerAd)
-                    ?: PartnerLogController.log(
-                        CUSTOM,
-                        "Unable to fire onPartnerAdRewarded for Unity Ads adapter. " +
-                                "Listener is null.",
-                    )
-            }
 
             PartnerLogController.log(DID_DISMISS)
             listener?.onPartnerAdDismissed(partnerAd, null) ?: PartnerLogController.log(
@@ -690,5 +672,39 @@ class UnityAdsAdapter : PartnerAdapter {
                         "Listener is null.",
             )
         }
+
+        private fun handleRewarded() {
+            PartnerLogController.log(DID_REWARD)
+            listener?.onPartnerAdRewarded(partnerAd)
+                ?: PartnerLogController.log(
+                    CUSTOM,
+                    "Unable to fire onPartnerAdRewarded for Unity Ads adapter. " +
+                            "Listener is null.",
+                )
+        }
+
+        val interstitialShowListener =
+            object : InterstitialShowListener {
+                override fun onFailed(unityAd: InterstitialAd, error: UnityAdsError) = handleFailed(error)
+
+                override fun onStarted(unityAd: InterstitialAd) = handleStarted()
+
+                override fun onClicked(unityAd: InterstitialAd) = handleClicked()
+
+                override fun onCompleted(unityAd: InterstitialAd, state: ShowFinishState) = handleCompleted()
+            }
+
+        val rewardedShowListener =
+            object : RewardedShowListener {
+                override fun onFailed(unityAd: RewardedAd, error: UnityAdsError) = handleFailed(error)
+
+                override fun onStarted(unityAd: RewardedAd) = handleStarted()
+
+                override fun onClicked(unityAd: RewardedAd) = handleClicked()
+
+                override fun onCompleted(unityAd: RewardedAd, state: ShowFinishState) = handleCompleted()
+
+                override fun onRewarded(rewardedAd: RewardedAd) = handleRewarded()
+            }
     }
 }
