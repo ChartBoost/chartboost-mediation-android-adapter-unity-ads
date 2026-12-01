@@ -311,6 +311,7 @@ class UnityAdsAdapter : PartnerAdapter {
 
             BannerAd.load(configuration) { banner, error ->
                 if (banner != null && error == null) {
+                    if (!continuation.isActive) return@load
                     readinessTracker[request.partnerPlacement] = true
                     bannerAds[request.identifier] = banner
 
