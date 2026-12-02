@@ -11,6 +11,12 @@ All official releases can be found on this repository's [releases page](https://
 
 ## Mediation 5
 
+### 5.4.22.0.1
+- This version of the adapter has been certified with Unity Ads SDK 4.22.0.
+- Migrated to the new Unity Ads APIs (`InitializationConfiguration`, `InterstitialAd`, `RewardedAd`, `BannerAd`); deprecated Unity Ads APIs are no longer used.
+- `UnityAdsAdapterConfiguration.debugMode` now sets the Unity Ads log level at initialization and only takes effect if set before the Unity Ads SDK is initialized.
+- Unity Ads privacy settings set directly through `MetaData` (e.g. `gdpr.consent`, `privacy.consent`, `pipl.consent`) are no longer read by Unity Ads once this adapter initializes it. Use `UnityAdsAdapterConfiguration.setGdprConsentOverride` / `setPrivacyConsentOverride`, or the `UnityAds.userConsent` / `userOptOut` / `nonBehavioral` setters instead.
+
 ### 5.4.22.0.0
 - This version of the adapter has been certified with Unity Ads SDK 4.22.0.
 
